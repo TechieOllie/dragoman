@@ -1,0 +1,103 @@
+import os,socket,tempfile,threading,unittest
+from unittest import mock
+import tests.util, snmp, gs348t, portcfg
+from snmp import D1D,D1Q,IF,IFX
+from tests.test_snmp import key
+N=52
+def mib():
+    m={f"{snmp.UPTIME}.0":1}
+    for i in range(1,62):
+        m|={f"{IF}.2.{i}":b"x",f"{IF}.3.{i}":6 if i<=N else 161,f"{IF}.7.{i}":1,f"{IF}.8.{i}":1,f"{IFX}.1.{i}":b"g%d"%i,f"{IFX}.15.{i}":1000,f"{IFX}.18.{i}":b"",f"{D1D}.1.4.1.2.{i}":i,f"{D1Q}.5.1.1.{i}":1,f"{gs348t.LAG_OF}.{i}":0}
+    for v,e,u in ((1,'fffffffffffff000','fffffffffffff7f8'),(4089,'0'*16,'0'*16)):
+        m|={f"{gs348t.EGRESS}.{v}":bytes.fromhex(e),f"{gs348t.UNTAGGED}.{v}":bytes.fromhex(u),f"{gs348t.ROW}.{v}":1}
+    return m
+class Switch(threading.Thread):
+    """GetBulk and Set, from the shape of the real tables."""
+    def __init__(self,m,bad=lambda o,n:None):
+        super().__init__(daemon=True); self.m=m; self.sets=[]; self.bad=bad
+        self.sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); self.sock.bind(("127.0.0.1",0)); self.port=self.sock.getsockname()[1]; self.start()
+    def run(self):
+        while True:
+            try: data,peer=self.sock.recvfrom(65535)
+            except OSError: return
+            _,body,_=snmp.read_tlv(data,0); _,com,pdu=snmp.items(body); num,_,bulk,binds=snmp.items(pdu[1]); err=0; late=None; out=b""
+            if pdu[0]==0xA3:
+                if com[1]!=b"write": continue
+                for _,b in snmp.items(binds[1]):
+                    (_,o),(t,v)=snmp.items(b); o=snmp.text_oid(o); val=snmp.value(t,v); self.sets.append((o,val))
+                    act=self.bad(o,len(self.sets))
+                    if act=="error": err=5; break
+                    if act=="ignore": continue
+                    vid=o.rpartition(".")[2]
+                    if o.startswith(gs348t.ROW+"."):
+                        if val==4: self.m|={f"{gs348t.ROW}.{vid}":1,f"{gs348t.EGRESS}.{vid}":bytes(8),f"{gs348t.UNTAGGED}.{vid}":bytes(8)}
+                        elif val==6: [self.m.pop(f"{t_}.{vid}") for t_ in (gs348t.ROW,gs348t.EGRESS,gs348t.UNTAGGED)]
+                    elif o.startswith(gs348t.EGRESS+"."): late=(vid,val)
+                    else: self.m[o]=val
+                if late:   # as the real one: whoever joins is untagged, whatever this write says
+                    k,uk=f"{gs348t.EGRESS}.{late[0]}",f"{gs348t.UNTAGGED}.{late[0]}"; old,new,u=(int.from_bytes(x) for x in (self.m[k],late[1],self.m[uk]))
+                    self.m[k]=late[1]; self.m[uk]=((u&~(old&~new))|(new&~old)).to_bytes(8)
+                out=binds[1]
+            else:
+                if com[1]!=b"public": continue
+                _,b=next(snmp.items(binds[1])); after=key(snmp.text_oid(next(snmp.items(b))[1])); n=snmp.value(*bulk)
+                f=sorted((key(o),o,v) for o,v in self.m.items() if key(o)>after)[:n]
+                out=b"".join(snmp.tlv(0x30,snmp.ber_oid(o)+(snmp.tlv(4,v) if isinstance(v,bytes) else snmp.ber_int(v))) for _,o,v in f)
+                if len(f)<n: out+=snmp.tlv(0x30,snmp.ber_oid("1.3.9")+snmp.tlv(0x82,b""))
+            self.sock.sendto(snmp.tlv(0x30,snmp.ber_int(1)+snmp.tlv(4,com[1])+snmp.tlv(0xA2,snmp.tlv(2,num[1])+snmp.ber_int(err)+snmp.ber_int(0)+snmp.tlv(0x30,out))),peer)
+def cfg(ports=None,vlans=(1,20)):
+    """All ports untagged in 1 and tagged in the others, but for {port: {key: value}}; key "access" is an access VLAN."""
+    t=["switch.stp.status=enabled"]
+    for k,v in enumerate(vlans,1): t+=[f"switch.vlan.{k}.id={v}",f"switch.vlan.{k}.status=enabled",f"switch.vlan.{k}.mode={'untagged' if v==1 else 'tagged'}"]
+    for n,p in (ports or {}).items():
+        for a,b in p.items():
+            if a=="access":
+                t+=[f"switch.port.{n}.pvid={b}"]+[f"switch.vlan.{k}.port.{n}.mode={'untagged' if v==b else 'exclude'}" for k,v in enumerate(vlans,1)]
+            else: t.append(f"switch.port.{n}.{a}={b}")
+    return "\n".join(t)
+class T(unittest.TestCase):
+    def make(self,bad=lambda o,n:None,m=None,**env):
+        self.sw=Switch(m or mib(),bad); self.addCleanup(self.sw.sock.close); d=tempfile.TemporaryDirectory(); self.addCleanup(d.cleanup)
+        e=mock.patch.dict(os.environ,{"SNMP_HOST":"127.0.0.1","SNMP_PORT":str(self.sw.port),"SNMP_COMMUNITY":"public","SNMP_UPLINK":"48","GS348T_APPLY":"1","GS348T_WRITE_COMMUNITY":"write",**env}); e.start(); self.addCleanup(e.stop)
+        for k,v in (("CONFIRM",1.5),): p=mock.patch.object(gs348t,k,v); p.start(); self.addCleanup(p.stop)
+        b=gs348t.GS348TBackend(d.name); b.first.release(); return b
+    def test_access_port_and_trunks(self):
+        b=self.make(); self.assertIs(b.apply(cfg({5:{"access":20}})),True)
+        live=b.read_config(); self.assertEqual((live.ports[5].native,live.ports[5].tagged),(20,frozenset()))
+        self.assertEqual((live.ports[48].native,live.ports[48].tagged),(1,frozenset({20})))
+        e,u=(int.from_bytes(self.sw.m[f"{t}.1"]) for t in (gs348t.EGRESS,gs348t.UNTAGGED))
+        self.assertEqual(u&0xfff,0x7f8); self.assertFalse(e&gs348t.bit(8,5)); self.assertTrue(e&gs348t.bit(8,6))
+        n=len(self.sw.sets); self.assertIs(b.apply(cfg({5:{"access":20}})),True); self.assertEqual(len(self.sw.sets),n)   # settled
+        self.assertIs(b.apply(cfg()),True); self.assertEqual(b.read_config().ports[5],portcfg.Port(tagged=frozenset({20})))  # and back
+    def test_never_without_a_vlan(self):
+        """Port 5 is in some VLAN, and port 48 in VLAN 1 untagged, after every single write."""
+        b=self.make(); bad=[]
+        def look(o,n):
+            m=self.sw.m; e={v:int.from_bytes(m[f"{gs348t.EGRESS}.{v}"]) for v in (1,20) if f"{gs348t.EGRESS}.{v}" in m}
+            if not any(x&gs348t.bit(8,5) for x in e.values()) or not e[1]&int.from_bytes(m[f"{gs348t.UNTAGGED}.1"])&gs348t.bit(8,48): bad.append(o)
+        self.sw.bad=look; self.assertIs(b.apply(cfg({5:{"access":20}})),True); self.assertIs(b.apply(cfg()),True); self.assertEqual(bad,[])
+    def test_name_and_state(self):
+        b=self.make(); self.assertIs(b.apply(cfg({7:{"name":"Hydra","status":"disabled"}},(1,))),True)
+        self.assertEqual(self.sw.sets,[(f"{gs348t.ALIAS}.7",b"Hydra"),(f"{gs348t.ADMIN}.7",2)])
+        self.assertIs(b.apply(cfg({},(1,))),True); self.assertEqual((self.sw.m[f"{gs348t.ALIAS}.7"],self.sw.m[f"{gs348t.ADMIN}.7"]),(b"",1))
+    def test_refusals(self):
+        m=mib(); m[f"{gs348t.LAG_OF}.9"]=54
+        for c,env,tables in ((cfg({48:{"status":"disabled"}}),{},None),(cfg({48:{"access":20}}),{},None),(cfg({3:{"access":20}}),{"GS348T_PROTECT":"1-4"},None),
+              (cfg({n:{"access":20} for n in range(1,10)}),{},None),(cfg({3:{"access":20}}),{},m),(cfg({},(1,4089)),{},None),(cfg({},(20,)),{},None)):
+            b=self.make(m=tables,**env); before=dict(self.sw.m); self.assertIs(b.apply(c),False); self.assertEqual(self.sw.sets,[]); self.assertEqual(self.sw.m,before)
+    def test_dry_run_and_hold_send_nothing(self):
+        b=self.make(GS348T_APPLY="0")
+        with self.assertLogs("dragoman.snmp") as l: self.assertIs(b.apply(cfg({5:{"access":20}})),True)
+        self.assertIn("would send: port 5: untagged VLAN 20","\n".join(l.output)); self.assertEqual(self.sw.sets,[])
+        b=self.make(); b.first.adopted(); self.assertNotEqual(b.apply(cfg({5:{"access":20}})),True); self.assertEqual(self.sw.sets,[])
+    def test_undone_when_refused_or_ignored(self):
+        for how in ("error","ignore"):
+            b=self.make(lambda o,n:how if o.startswith(gs348t.PVID+".") else None); before=dict(self.sw.m)
+            self.assertIs(b.apply(cfg({5:{"access":20}})),False); self.assertEqual(self.sw.m,before)
+    def test_every_failure_point_is_undone(self):
+        for at in range(1,9):
+            b=self.make(lambda o,n:"error" if n==at else None); before=dict(self.sw.m); r=b.apply(cfg({5:{"access":20,"name":"x","status":"disabled"}}))
+            self.assertTrue(r is True or self.sw.m==before,(at,r))
+    def test_needs_settings(self):
+        for e in ({"GS348T_WRITE_COMMUNITY":""},{"SNMP_UPLINK":"0"}):
+            with self.assertRaises(ValueError): self.make(**e)
