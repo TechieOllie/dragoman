@@ -1,5 +1,11 @@
 # dragoman
 
+> **This is a modified version** of [wmcparla/dragoman](https://github.com/wmcparla/dragoman), based on its release 0.18.0 and
+> changed since 25 December 2026. It can also change a **Netgear GS348T** from UniFi ([docs/gs348t.md](docs/gs348t.md)), and
+> has only been used on two of them. Everything else is the original project's work. Please report problems with the GS348T
+> here, not there. The published image `ghcr.io/wmcparla/dragoman` does not contain these changes: build your own with
+> `docker build -t dragoman-gs348t agent/`. Not affiliated with or endorsed by Netgear.
+
 **Manage the switches you already own from your UniFi Network controller.**
 
 dragoman makes a Cisco, MikroTik, OpenWrt or other switch appear in UniFi as a UniFi switch. You adopt it, see its ports,
@@ -31,6 +37,9 @@ your UniFi gear.
 | **Ubiquiti EdgeSwitch** | Show and change: starting point | Showing: a real ES-16-XG. Changing: a simulated switch only | [edgeswitch](docs/edgeswitch.md) |
 | **Horaco**, Sodola, keepLINK and similar 2.5G | Show and change: starting point | The makers' firmware in an emulator; no real switch | [horaco](docs/horaco.md) |
 | **TP-Link Omada, Netgear**, others with SNMP | Show only: starting point | Other makers' virtual switches; no TP-Link or Netgear | [snmp](docs/snmp.md) |
+
+**Netgear GS348T, in this modified version only:** the SNMP backend can also change it, as an option. A starting point, used
+on two real switches in one network for a short time ([gs348t](docs/gs348t.md)).
 
 - **Working** means used on a real network. Each guide says what was proven and what was not.
 - **Starting point** means expect rough edges and missing features. Don't put one on a network you need.

@@ -77,8 +77,8 @@ class T(unittest.TestCase):
             if not any(x&gs348t.bit(8,5) for x in e.values()) or not e[1]&int.from_bytes(m[f"{gs348t.UNTAGGED}.1"])&gs348t.bit(8,48): bad.append(o)
         self.sw.bad=look; self.assertIs(b.apply(cfg({5:{"access":20}})),True); self.assertIs(b.apply(cfg()),True); self.assertEqual(bad,[])
     def test_name_and_state(self):
-        b=self.make(); self.assertIs(b.apply(cfg({7:{"name":"Hydra","status":"disabled"}},(1,))),True)
-        self.assertEqual(self.sw.sets,[(f"{gs348t.ALIAS}.7",b"Hydra"),(f"{gs348t.ADMIN}.7",2)])
+        b=self.make(); self.assertIs(b.apply(cfg({7:{"name":"Printer","status":"disabled"}},(1,))),True)
+        self.assertEqual(self.sw.sets,[(f"{gs348t.ALIAS}.7",b"Printer"),(f"{gs348t.ADMIN}.7",2)])
         self.assertIs(b.apply(cfg({},(1,))),True); self.assertEqual((self.sw.m[f"{gs348t.ALIAS}.7"],self.sw.m[f"{gs348t.ADMIN}.7"]),(b"",1))
     def test_refusals(self):
         m=mib(); m[f"{gs348t.LAG_OF}.9"]=54
