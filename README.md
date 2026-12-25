@@ -3,8 +3,8 @@
 > **This is a modified version** of [wmcparla/dragoman](https://github.com/wmcparla/dragoman), based on its release 0.18.0 and
 > changed since 25 December 2026. It can also change a **Netgear GS348T** from UniFi ([docs/gs348t.md](docs/gs348t.md)), and
 > has only been used on two of them. Everything else is the original project's work. Please report problems with the GS348T
-> here, not there. The published image `ghcr.io/wmcparla/dragoman` does not contain these changes: build your own with
-> `docker build -t dragoman-gs348t agent/`. Not affiliated with or endorsed by Netgear.
+> here, not there. Its image is `ghcr.io/techieollie/dragoman:0.18.0-gs348t.4`; the original's, named in the guides, does
+> not contain these changes. Not affiliated with or endorsed by Netgear.
 
 **Manage the switches you already own from your UniFi Network controller.**
 
