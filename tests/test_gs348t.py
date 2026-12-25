@@ -115,10 +115,28 @@ class T(unittest.TestCase):
     def test_a_failed_save_is_said_and_undoes_nothing(self):
         for status, words in ((4, "reports that it failed"), (2, "still saving"), (1, "not started")):
             result, said, _ = self.saves(status)
-            self.assertIs(result, True)
+            self.assertIsNone(result)   # not reported as applied: the controller shows Provisioning
             self.assertIn("NOT SAVED", said)
             self.assertIn(words, said)
             self.assertEqual(self.sw.m[f"{gs348t.PVID}.5"], 20)
+    def test_a_failed_save_is_tried_again_until_it_works_and_then_never(self):
+        status = 4
+        def on(o, n):
+            if o == f"{gs348t.SAVE}.0":
+                self.sw.m[f"{gs348t.SAVED}.0"] = status
+        b = self.make(on, mib() | {f"{gs348t.SAVE}.0": 2, f"{gs348t.SAVED}.0": 1})
+        saves = lambda: sum(o == f"{gs348t.SAVE}.0" for o, _ in self.sw.sets)
+        want = cfg({5: {"access": 20}})
+        self.assertIsNone(b.apply(want))
+        n = len(self.sw.sets)
+        self.assertIs(b._reconcile(drift=True), True)   # the minute check does not hurry it
+        self.assertEqual(saves(), 1)
+        again = gs348t.GS348TBackend(os.path.dirname(b.saved))   # a restarted agent still knows
+        status = 3
+        self.assertIs(again.apply(want), True)
+        self.assertEqual((saves(), len(self.sw.sets)), (2, n + 1))   # the save alone, no change sent twice
+        self.assertIs(again.apply(want), True)
+        self.assertEqual(saves(), 2)
     def test_an_undone_change_is_not_saved(self):
         result, _, own = self.saves(bad=lambda o, n: "error" if o.startswith(gs348t.PVID + ".") else None)
         self.assertIs(result, False)
@@ -126,9 +144,10 @@ class T(unittest.TestCase):
     def test_a_switch_without_the_save_command(self):
         b = self.make()
         with self.assertLogs("dragoman.snmp") as l:
-            self.assertIs(b.save(), False)
+            self.assertIs(b.save(), True)   # said once, never held against the config
         self.assertIn("no save command", "\n".join(l.output))
         self.assertEqual(self.sw.sets, [])
+        self.assertTrue(os.path.exists(b.saved))
     def test_needs_settings(self):
         for e in ({"GS348T_WRITE_COMMUNITY":""},{"SNMP_UPLINK":"0"}):
             with self.assertRaises(ValueError): self.make(**e)

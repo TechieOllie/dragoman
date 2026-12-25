@@ -27,6 +27,7 @@ CONFIRM = 20
 # agentSaveConfig and agentSaveConfigStatus of NETGEAR-SMART-SWITCHING-MIB. The only command of this group that may ever be
 # written: its neighbours reset the switch to factory settings (.2) and restart it (.10).
 SAVE, SAVED = "1.3.6.1.4.1.4526.11.1.3.1", "1.3.6.1.4.1.4526.11.1.3.11"
+SAVE_EVERY = 300   # seconds between tries at a save that failed, beside those for a config the controller sends again
 SAVE_STATES = {1: "not started", 2: "still saving", 3: "", 4: "the switch reports that it failed"}
 RESERVED = (4089,)   # the switch's own Auto-Video VLAN
 
@@ -220,7 +221,8 @@ class GS348TBackend(SnmpBackend):
         if not self.uplink:
             raise ValueError("GS348T_CONTROL=1 needs SNMP_UPLINK, the port toward the gateway")
         self.writer = Writer(self.host, self.client.address[1], community) if self.apply_enabled else None
-        self._raw = None
+        self._raw, self._save_t = None, 0
+        self.saved = os.path.join(state_dir, "gs348t-saved")   # there while all we changed is saved on the switch
         log.info("GS348T control: VLANs, port on/off and names; %s", "APPLY ON: changes are sent to the switch"
                  if self.apply_enabled else "dry run: changes are only logged")
 
@@ -243,7 +245,14 @@ class GS348TBackend(SnmpBackend):
             except polled.ERRORS as exc:
                 log.info("snmp: cannot read %s (%s)", self.host, exc)
                 return None
-        return PolledBackend._reconcile(self, drift)
+        result = PolledBackend._reconcile(self, drift)
+        if result is not True or not self.apply_enabled or os.path.exists(self.saved):
+            return result
+        if drift and time.time() - self._save_t < SAVE_EVERY:
+            return result
+        self._save_t = time.time()
+        # None: not reported as applied, so the controller goes on showing the switch as Provisioning and sends it again
+        return True if self.save() else None
 
     def refused(self, want, live):
         return refusals(want, live, self._raw, self.uplink, self.protect, self.most)
@@ -264,32 +273,38 @@ class GS348TBackend(SnmpBackend):
             return False
         ops = operations(want, raw)
         log.info("translator: %d changes for %s", len(ops), self.host)
+        if os.path.exists(self.saved):   # before the first write: a crash from here on leaves "not saved"
+            os.remove(self.saved)
         try:
             self._send(ops)
             left = self._wait(lambda: "; ".join(f"{w}: {t}" for w, t, _ in portcfg.diff(want, self.read_config())))
         except polled.ERRORS as exc:
             left = f"a change failed: {exc}"
         if not left:
-            self.save()
-            return True
+            return True   # _reconcile saves it
         log.info("translator: NOT CONFIRMED on %s (%s); putting the old settings back", self.host, left)
         return self._undo(raw)
 
     def save(self):
-        """Saves what the switch runs, so that it survives a restart: a change made over SNMP is otherwise lost then. True
-        when the switch says it is saved. A failure undoes nothing: the change works, and is repaired after a restart."""
+        """Saves what the switch runs, so that it survives a restart: a change made over SNMP is otherwise lost then. False
+        when that failed and is to be tried again. A failure undoes nothing: the change works until a restart."""
         try:
-            if self.client.walk(SAVE).get("0") is None:
-                left = "it has no save command"
-            else:
+            able = self.client.walk(SAVE).get("0") is not None
+            if able:
                 self.writer.set([(f"{SAVE}.0", integer(1))])
                 left = self._wait(lambda: SAVE_STATES.get(self.client.walk(SAVED).get("0"), "unknown status"))
+            else:
+                left = "it has no save command"
         except polled.ERRORS as exc:
-            left = str(exc)
+            able, left = True, str(exc)
         if left:
             log.info("WARNING: the settings of %s are NOT SAVED (%s): a restart of the switch loses them", self.host, left)
-            return False
-        log.info("translator: saved on %s", self.host)
+            if able:
+                return False
+        else:
+            log.info("translator: saved on %s", self.host)
+        with open(self.saved, "w") as fh:   # also without the command: trying again would not help
+            fh.write(time.strftime("%Y-%m-%dT%H:%M:%S\n"))
         return True
 
     def _wait(self, check):
