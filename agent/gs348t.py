@@ -3,8 +3,7 @@
 Changes three things only: VLANs per port (untagged and tagged), port on or off, port names. Switched on with
 GS348T_CONTROL=1. It then only logs what it would change (dry run) until GS348T_APPLY=1 as well.
 
-It never deletes a VLAN, except one it made in a push that it is undoing. Whether the switch keeps these changes after a
-power cycle is not known.
+It never deletes a VLAN, except one it made in a push that it is undoing. Every confirmed change is saved on the switch.
 """
 
 import logging
@@ -25,6 +24,10 @@ EGRESS, UNTAGGED, ROW, VNAME, PVID = f"{D1Q}.3.1.2", f"{D1Q}.3.1.4", f"{D1Q}.3.1
 ADMIN, ALIAS = f"{IF}.7", f"{IFX}.18"
 LAG_OF = "1.2.840.10006.300.43.1.2.1.1.13"   # dot3adAggPortAttachedAggID: 0 for a port in no aggregation
 CONFIRM = 20
+# agentSaveConfig and agentSaveConfigStatus of NETGEAR-SMART-SWITCHING-MIB. The only command of this group that may ever be
+# written: its neighbours reset the switch to factory settings (.2) and restart it (.10).
+SAVE, SAVED = "1.3.6.1.4.1.4526.11.1.3.1", "1.3.6.1.4.1.4526.11.1.3.11"
+SAVE_STATES = {1: "not started", 2: "still saving", 3: "", 4: "the switch reports that it failed"}
 RESERVED = (4089,)   # the switch's own Auto-Video VLAN
 
 
@@ -267,9 +270,27 @@ class GS348TBackend(SnmpBackend):
         except polled.ERRORS as exc:
             left = f"a change failed: {exc}"
         if not left:
+            self.save()
             return True
         log.info("translator: NOT CONFIRMED on %s (%s); putting the old settings back", self.host, left)
         return self._undo(raw)
+
+    def save(self):
+        """Saves what the switch runs, so that it survives a restart: a change made over SNMP is otherwise lost then. True
+        when the switch says it is saved. A failure undoes nothing: the change works, and is repaired after a restart."""
+        try:
+            if self.client.walk(SAVE).get("0") is None:
+                left = "it has no save command"
+            else:
+                self.writer.set([(f"{SAVE}.0", integer(1))])
+                left = self._wait(lambda: SAVE_STATES.get(self.client.walk(SAVED).get("0"), "unknown status"))
+        except polled.ERRORS as exc:
+            left = str(exc)
+        if left:
+            log.info("WARNING: the settings of %s are NOT SAVED (%s): a restart of the switch loses them", self.host, left)
+            return False
+        log.info("translator: saved on %s", self.host)
+        return True
 
     def _wait(self, check):
         end = time.monotonic() + CONFIRM

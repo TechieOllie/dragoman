@@ -98,6 +98,37 @@ class T(unittest.TestCase):
         for at in range(1,9):
             b=self.make(lambda o,n:"error" if n==at else None); before=dict(self.sw.m); r=b.apply(cfg({5:{"access":20,"name":"x","status":"disabled"}}))
             self.assertTrue(r is True or self.sw.m==before,(at,r))
+    def saves(self, status=3, bad=lambda o, n: None):
+        """A switch with the save command, whose status then reads `status`; (result, log, writes to Netgear's own branch)."""
+        b = self.make(lambda o, n: self.sw.m.update({f"{gs348t.SAVED}.0": status}) if o == f"{gs348t.SAVE}.0" else bad(o, n),
+                      mib() | {f"{gs348t.SAVE}.0": 2, f"{gs348t.SAVED}.0": 1})
+        with self.assertLogs("dragoman.snmp") as l:
+            result = b.apply(cfg({5: {"access": 20, "name": "x", "status": "disabled"}}))
+        return result, "\n".join(l.output), [s for s in self.sw.sets if s[0].startswith("1.3.6.1.4.1.")]
+    def test_a_confirmed_change_is_saved_last_and_once(self):
+        result, said, own = self.saves()
+        self.assertIs(result, True)
+        self.assertIn("translator: saved on", said)
+        # nothing else in Netgear's branch, ever: .3.2 is a factory reset, .3.10 a restart
+        self.assertEqual(own, [("1.3.6.1.4.1.4526.11.1.3.1.0", 1)])
+        self.assertEqual(self.sw.sets[-1], own[0])
+    def test_a_failed_save_is_said_and_undoes_nothing(self):
+        for status, words in ((4, "reports that it failed"), (2, "still saving"), (1, "not started")):
+            result, said, _ = self.saves(status)
+            self.assertIs(result, True)
+            self.assertIn("NOT SAVED", said)
+            self.assertIn(words, said)
+            self.assertEqual(self.sw.m[f"{gs348t.PVID}.5"], 20)
+    def test_an_undone_change_is_not_saved(self):
+        result, _, own = self.saves(bad=lambda o, n: "error" if o.startswith(gs348t.PVID + ".") else None)
+        self.assertIs(result, False)
+        self.assertEqual(own, [])
+    def test_a_switch_without_the_save_command(self):
+        b = self.make()
+        with self.assertLogs("dragoman.snmp") as l:
+            self.assertIs(b.save(), False)
+        self.assertIn("no save command", "\n".join(l.output))
+        self.assertEqual(self.sw.sets, [])
     def test_needs_settings(self):
         for e in ({"GS348T_WRITE_COMMUNITY":""},{"SNMP_UPLINK":"0"}):
             with self.assertRaises(ValueError): self.make(**e)
